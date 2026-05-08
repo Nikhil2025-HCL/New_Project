@@ -1,0 +1,179 @@
+import asyncio
+import os
+import sys
+from pathlib import Path
+from utils import email_utils
+import uuid
+from flask import Flask, request, jsonify, send_file, Response
+import subprocess
+import time
+from flask_cors import CORS
+import threading
+import glob
+import queue
+import json
+from utils.email_utils import send_email
+import uuid
+from datetime import datetime
+from utils.reporter import TestReporter
+import dotenv
+
+dotenv.load_dotenv()
+
+test_status_queue = queue.Queue()
+sys.path.append(str(Path(__file__).parent / "utils"))
+
+from utils.web_test_runner import NaturalLanguageTestRunner
+from utils.web_test_runner import ConsolidatedHTMLReporter
+
+async def main():
+    """Main function to run natural language tests."""
+    print(" Starting Natural Language Test Runner....")
+    print("=" * 50)
+    
+    if not os.getenv("LOGIN_EMAIL") or not os.getenv("LOGIN_PASSWORD"):
+        print("Warning: LOGIN_EMAIL and LOGIN_PASSWORD are not set.")
+
+        print("   Tests will run without authentication.")
+        print("   Set these environment variables for full functionality.")
+        print()
+    
+    try:
+        runner = NaturalLanguageTestRunner()
+        from utils.blob_storage import BlobStorageManager
+        blob_storage = BlobStorageManager()
+        html_report = await runner.run_tests()
+
+        # Save cache after successful test execution
+        try:
+            if hasattr(runner, 'ai_agent') and runner.ai_agent:
+                runner.ai_agent.save_cache()
+        except Exception as cache_err:
+            print(f"[CACHE] Cache save after tests failed (non-fatal): {cache_err}")
+
+        print(f"[DEBUG] HTML report returned from runner: {html_report}")
+        print(f"[DEBUG] File exists: {os.path.exists(html_report)}")
+        summary_data2 = runner.get_summary_data()
+        test_run_id = str(uuid.uuid4())
+        reports_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'reports')
+        html_reports = glob.glob(os.path.join(reports_dir, 'report_*.html'))
+        if html_reports:
+            latest_report = max(html_reports, key=os.path.getctime)
+            print(f"[DEBUG] Forcing upload of most recent HTML report: {latest_report}")
+            report_url = blob_storage.upload_html_report(latest_report, test_run_id)
+        else:
+            print("[ERROR] No HTML reports found to upload.")
+            report_url = None
+        test_status_queue.put({
+            "type": "complete",
+            "htmlReport": html_report,
+            "excelReport": "latest_report.xlsx",
+            "reportUrl": report_url,
+            "message": "Test completed successfully"
+        })
+        # High-level summary from runner (already includes start/end and totals)
+        summary_data = {
+            "Run Start Time": summary_data2["Run Start Time"],
+            "Run End Time": summary_data2["Run End Time"],
+            "Total Steps": summary_data2["Total Steps"],
+            "Total Steps Passed": summary_data2["Total Steps Passed"],
+            "Total Steps Failed": summary_data2["Total Steps Failed"],
+        }
+        
+        BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+        # Reports for this agent are written to backend/reports (not utils/reports)
+        REPORTS_DIR = os.path.join(BASE_DIR, "reports")
+
+        latest_json = os.path.join(REPORTS_DIR, "latest_report.json")
+
+        # Default structures so they always exist, even if latest_report.json is missing
+        test_cases = []
+        test_summary = {
+            "columns": ["Total", "Passed", "Failed", "Skipped", "Pass %"],
+            "values": [0, 0, 0, 0, "0%"],
+        }
+        execution_summary = {
+            "columns": ["Run Start Time", "Run End Time", "Total Duration"],
+            "values": [
+                summary_data["Run Start Time"],
+                summary_data["Run End Time"],
+                (
+                    str(
+                        datetime.strptime(summary_data["Run End Time"], "%Y-%m-%d %H:%M:%S")
+                        - datetime.strptime(summary_data["Run Start Time"], "%Y-%m-%d %H:%M:%S")
+                    ).replace("0 days ", "")
+                    if summary_data.get("Run Start Time") and summary_data.get("Run End Time")
+                    else ""
+                ),
+            ],
+        }
+        detailed_report = {
+            "columns": [],
+            "rows": [],
+        }
+
+        if os.path.exists(latest_json):
+            with open(latest_json, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            rows = data.get("rows", [])
+            columns = data.get("columns", [])
+
+            # Build test summary from per-testcase results
+            statuses_lower = [str(r.get("Status", "")).lower() for r in rows]
+            passed_count = sum(1 for s in statuses_lower if s == "passed")
+            failed_count = sum(1 for s in statuses_lower if s == "failed")
+            skipped_count = sum(1 for s in statuses_lower if s == "skipped")
+            total_count = passed_count + failed_count + skipped_count
+            pass_percent = f"{int((passed_count / total_count) * 100)}%" if total_count else "0%"
+            test_summary = {
+                "columns": ["Total", "Passed", "Failed", "Skipped", "Pass %"],
+                "values": [total_count, passed_count, failed_count, skipped_count, pass_percent],
+            }
+
+            detailed_report = {
+                "columns": columns,
+                "rows": rows,
+            }
+
+            # Build simple test_cases list for compatibility (id + title)
+            test_cases = [
+                {
+                    "id": r.get("Test Case ID", r.get("id", 0)),
+                    "title": r.get("Test Case Title", r.get("title", "")),
+                }
+                for r in rows
+            ]
+
+        # Email
+        login_url = os.environ.get("LOGIN_URL", "N/A")
+        print(summary_data2)
+
+        mailrecipients = os.getenv("toRecipients", "").strip()
+        send_email(
+            mailrecipients,
+            report_url,
+            login_url,
+            summary_data,
+            test_cases,
+            test_summary,
+            execution_summary,
+            detailed_report,
+        )
+
+        print("\n ok Test execution completed successfully!")
+
+    except Exception as e:
+        print(f"\n Test execution failed: {e}")
+        # Save cache even on failure so partial results are not lost
+        try:
+            if 'runner' in locals() and hasattr(runner, 'ai_agent') and runner.ai_agent:
+                runner.ai_agent.save_cache()
+        except Exception as cache_err:
+            print(f"[CACHE] Cache save on failure failed (non-fatal): {cache_err}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    asyncio.run(main()) 
